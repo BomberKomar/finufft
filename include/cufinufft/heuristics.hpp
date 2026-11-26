@@ -1,11 +1,9 @@
 #ifndef CUFINUFFT_HEURISTICS_HPP
 #define CUFINUFFT_HEURISTICS_HPP
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <optional>
 
 #include <cuda_runtime.h>
 
@@ -31,15 +29,11 @@ template<typename T>
 void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int dim,
                              const CUFINUFFT_BIGINT *mstu, cufinufft_opts *opts);
 
-struct method3_config {
-  std::array<int, 3> binsize;
-  int np;
-};
-
-// Method 3 bins and np that fit in shared memory, if any.
+// For gpu_method=0: method 2 (SM) for type 1/3 if its bins fit in shared memory,
+// otherwise method 1 (GM).
 template<typename T>
-std::optional<method3_config> method3_shared_config(const GpuCapabilities &gpu, int dim,
-                                                    int ns, const cufinufft_opts &opts);
+int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns,
+                  const cufinufft_opts &opts);
 
 // Method 3 uses global memory if nothing fits in shared memory, or if the auto bin is
 // capped at 3/4 of its default or less. Global memory is then usually faster.
@@ -53,8 +47,8 @@ template<typename T>
 void cufinufft_setup_method3_global(const GpuCapabilities &gpu, int dim, int ns,
                                     cufinufft_opts *opts);
 
-// Cells of the padded tile.
-std::int64_t method3_tile_cells(int dim, int ns, const cufinufft_opts &opts);
+// Grid points in one padded tile.
+std::int64_t method3_subgrid_size(int dim, int ns, const cufinufft_opts &opts);
 
 // Per-launch limits with the tile in global memory.
 inline constexpr std::size_t method3_global_budget = std::size_t(64) << 20;

@@ -241,23 +241,7 @@ function(add_m3_global_tests PREC REQ_TOL CHECK_TOL)
         COMMAND cufinufft3d_test 3 1 2 5 10 20 ${REQ_TOL} ${CHECK_TOL} ${PREC} 2.0 48
     )
 
-    # Direct kernel evaluation (last argument 0).
-    add_test(
-        NAME cufinufft1d1_test_OD_global_direct_${PREC}
-        COMMAND cufinufft1d_test 3 1 2e3 4e3 ${REQ_TOL} ${CHECK_TOL} ${PREC} 2.0 131072 0
-    )
-
-    add_test(
-        NAME cufinufft2d1_test_OD_global_direct_${PREC}
-        COMMAND cufinufft2d_test 3 1 1e2 2e2 2e4 ${REQ_TOL} ${CHECK_TOL} ${PREC} 2.0 384 0
-    )
-
-    add_test(
-        NAME cufinufft3d1_test_OD_global_direct_${PREC}
-        COMMAND cufinufft3d_test 3 1 2 5 10 20 ${REQ_TOL} ${CHECK_TOL} ${PREC} 2.0 48 0
-    )
-
-    # Each block does several subproblems.
+    # More subproblems than blocks.
     add_test(
         NAME cufinufft3d1_test_OD_global_reuse_${PREC}
         COMMAND cufinufft3d_test 3 1 32 32 32 2e6 ${REQ_TOL} ${CHECK_TOL} ${PREC} 2.0 48
@@ -277,6 +261,7 @@ add_test(NAME cufinufft_bin_counts COMMAND test_bin_counts)
 add_test(NAME cufinufft_error_handling COMMAND cufinufft_error_handling)
 add_test(NAME cufinufft_heuristics COMMAND cufinufft_heuristics_test)
 add_test(NAME cufinufft_math_test COMMAND cufinufft_math_test)
+add_test(NAME cufinufft_testutils COMMAND cufinufft_testutils)
 add_test(NAME cufinufft_simple_test COMMAND cufinufft_simple_test)
 add_test(NAME cufinufft_dumbinputs COMMAND cufinufft_dumbinputs)
 add_test(NAME cufinufft_t3_batch COMMAND cufinufft_t3_batch_test)

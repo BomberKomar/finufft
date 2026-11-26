@@ -30,10 +30,10 @@ template<typename T, int ndim, int ns> struct output_driven_scratch {
   kernel_data *kerevals;
   local_start *shift;
 
-  __device__ output_driven_scratch(cuda_complex<T> *shared, int tile_cells, int np,
+  __device__ output_driven_scratch(cuda_complex<T> *shared, int subgrid_size, int np,
                                    cuda_complex<T> *global_tile)
       : local_subgrid(global_tile ? global_tile : shared),
-        nupts_sm(global_tile ? shared : shared + tile_cells),
+        nupts_sm(global_tile ? shared : shared + subgrid_size),
         kerevals(reinterpret_cast<kernel_data *>(nupts_sm + np)),
         shift(reinterpret_cast<local_start *>(kerevals + np)) {}
 };
@@ -47,7 +47,8 @@ __device__ FINUFFT_FLATTEN void spread_output_driven_subprob(
   T es_beta = p.es_beta;
 
   // assume that bin_size > ns/2;
-  // A block does one subproblem, or several with the tile in global memory.
+  // Shared memory: block b spreads subproblem b. Global memory: subproblems
+  // b, b + gridDim.x, b + 2 * gridDim.x, ...
   auto info         = compute_subprob_block_info<T, ndim>(p, subpidx);
   auto &binsizes    = info.binsizes;
   auto &offset      = info.offset;
@@ -125,7 +126,7 @@ __device__ FINUFFT_FLATTEN void spread_output_driven_subprob(
 template<typename T, int KEREVALMETH, int ndim, int ns, bool GLOBAL>
 __global__ FINUFFT_FLATTEN void spread_output_driven(
     cufinufft_gpu_data<T> p, const cuda_complex<T> *c, cuda_complex<T> *fw, int np,
-    cuda_complex<T> *tiles, int tile_cells) {
+    cuda_complex<T> *tiles, int subgrid_size) {
   extern __shared__ char sharedbuf[];
   // Dynamic shared memory has no type.
   auto *shared = reinterpret_cast<cuda_complex<T> *>(sharedbuf);
@@ -133,7 +134,7 @@ __global__ FINUFFT_FLATTEN void spread_output_driven(
     spread_output_driven_subprob<T, KEREVALMETH, ndim, ns>(p, c, fw, np, blockIdx.x,
                                                            shared, nullptr);
   } else {
-    cuda_complex<T> *tile = tiles + std::size_t(blockIdx.x) * tile_cells;
+    cuda_complex<T> *tile = tiles + std::size_t(blockIdx.x) * subgrid_size;
     for (int subpidx = blockIdx.x; subpidx < p.totalnumsubprob; subpidx += gridDim.x) {
       spread_output_driven_subprob<T, KEREVALMETH, ndim, ns>(p, c, fw, np, subpidx,
                                                              shared, tile);
@@ -157,20 +158,20 @@ void spread_output_driven_launch(const cufinufft_plan_t<T> &d_plan,
   using cufinufft::common::method3_global_blocks_per_sm;
   using cufinufft::common::method3_global_budget;
   const bool global = d_plan.method3_global;
-  const std::int64_t tile_cells =
-      cufinufft::common::method3_tile_cells(ndim, ns, d_plan.opts);
+  const std::int64_t subgrid_size =
+      cufinufft::common::method3_subgrid_size(ndim, ns, d_plan.opts);
   std::int64_t nblocks = d_plan.totalnumsubprob;
   if (global) {
     const std::int64_t per_device = std::int64_t(method3_global_blocks_per_sm) *
                                     std::max(1, d_plan.gpu.multiprocessor_count);
     // >= 1, checked in cufinufft_setup_method3_global
     const std::int64_t in_budget =
-        method3_global_budget / (tile_cells * sizeof(cuda_complex<T>));
+        method3_global_budget / (subgrid_size * sizeof(cuda_complex<T>));
     nblocks = std::min({nblocks, per_device, in_budget});
   }
   // Uninitialized: each subproblem sets its tile to zero.
-  const gpu_scratch<cuda_complex<T>> tiles(global ? std::size_t(nblocks * tile_cells) : 0,
-                                           d_plan.alloc);
+  const gpu_scratch<cuda_complex<T>> tiles(
+      global ? std::size_t(nblocks * subgrid_size) : 0, d_plan.alloc);
 
   const auto launch = [&](auto kernel) {
     cufinufft_set_shared_memory(kernel, d_plan);
@@ -179,7 +180,7 @@ void spread_output_driven_launch(const cufinufft_plan_t<T> &d_plan,
     for (std::int64_t t = 0; t < blksize; t++) {
       kernel<<<int(nblocks), nthreads, sharedplanorysize, d_plan.stream>>>(
           d_plan, c + t * d_plan.M, fw + t * d_plan.nf, d_plan.opts.gpu_np, tiles.data(),
-          int(tile_cells));
+          int(subgrid_size));
       THROW_IF_CUDA_ERROR();
     }
   };

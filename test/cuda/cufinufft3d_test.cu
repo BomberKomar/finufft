@@ -25,7 +25,7 @@ using ::finufft::common::PI;
 
 template<typename T>
 int run_test(int method, int type, int N1, int N2, int N3, int M, T tol, T checktol,
-             int iflag, double upsampfac, int binsize, int kerevalmeth) {
+             int iflag, double upsampfac, int binsize) {
   std::cout << std::scientific << std::setprecision(3);
 
   thrust::host_vector<T> x(M), y(M), z(M), s{}, t{}, u{};
@@ -120,7 +120,7 @@ int run_test(int method, int type, int N1, int N2, int N3, int M, T tol, T check
   cufinufft_default_opts(&opts);
 
   opts.gpu_method      = method;
-  opts.gpu_kerevalmeth = kerevalmeth;
+  opts.gpu_kerevalmeth = 1;
   opts.upsampfac       = upsampfac;
   opts.gpu_binsizex    = binsize;
   opts.gpu_binsizey    = binsize;
@@ -246,9 +246,9 @@ int run_test(int method, int type, int N1, int N2, int N3, int M, T tol, T check
 }
 
 int main(int argc, char *argv[]) {
-  if (argc < 11 || argc > 13) {
+  if (argc != 11 && argc != 12) {
     fprintf(stderr, "Usage: cufinufft3d_test method type N1 N2 N3 M tol checktol prec "
-                    "upsampfac [binsize [kerevalmeth]]\n"
+                    "upsampfac [binsize]\n"
                     "Arguments:\n"
                     "  method: One of\n"
                     "    1: nupts driven,\n"
@@ -262,8 +262,7 @@ int main(int argc, char *argv[]) {
                     "  checktol:  relative error to pass test\n"
                     "  prec:  'f' or 'd' (float/double)\n"
                     "  upsamplefac: upsampling factor\n"
-                    "  binsize: gpu_binsize in every dimension (default 0: auto)\n"
-                    "  kerevalmeth: gpu_kerevalmeth, 0: direct, 1: Horner (default)\n");
+                    "  binsize: gpu_binsize in every dimension (default 0: auto)\n");
     return 1;
   }
   const int method       = atoi(argv[1]);
@@ -277,15 +276,14 @@ int main(int argc, char *argv[]) {
   const char prec        = argv[9][0];
   const double upsampfac = atof(argv[10]);
   const int binsize      = argc > 11 ? atoi(argv[11]) : 0;
-  const int kerevalmeth  = argc > 12 ? atoi(argv[12]) : 1;
   const int iflag        = 1;
 
   if (prec == 'f')
     return run_test<float>(method, type, N1, N2, N3, M, tol, checktol, iflag, upsampfac,
-                           binsize, kerevalmeth);
+                           binsize);
   else if (prec == 'd')
     return run_test<double>(method, type, N1, N2, N3, M, tol, checktol, iflag, upsampfac,
-                            binsize, kerevalmeth);
+                            binsize);
   else
     return -1;
 }

@@ -329,29 +329,14 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
   }
   {
     /* Automatically set GPU method. */
-    const bool auto_method = opts.gpu_method == 0;
-    if (auto_method) {
-      // Default to method 2 (SM) for type 1/3, otherwise method 1 (GM).
-      opts.gpu_method = (type == 1 || type == 3) ? 2 : 1;
-    }
-    method3_global = opts.gpu_method == 3 &&
-                     method3_uses_global<T>(gpu, dim, spopts.nspread, opts);
-    try {
-      if (!method3_global)
-        cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
-    } catch (const std::runtime_error &e) {
-      if (auto_method) {
-        // Auto-selection of SM failed, fall back to GM and try again.
-        opts.gpu_method = 1;
-        cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
-      } else {
-        // User-specified method failed, or the fallback GM method failed.
-        fprintf(stderr, "%s, method %d\n", e.what(), opts.gpu_method);
-        throw finufft::exception(FINUFFT_ERR_INSUFFICIENT_SHMEM);
-      }
-    }
+    if (opts.gpu_method == 0)
+      opts.gpu_method = choose_method<T>(gpu, type, dim, spopts.nspread, opts);
+    method3_global =
+        opts.gpu_method == 3 && method3_uses_global<T>(gpu, dim, spopts.nspread, opts);
     if (method3_global)
       cufinufft_setup_method3_global<T>(gpu, dim, spopts.nspread, &opts);
+    else
+      cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
     THROW_IF_CUDA_ERROR();
   }
 
