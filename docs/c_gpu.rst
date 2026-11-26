@@ -425,11 +425,11 @@ Algorithm performance options
 
 **gpu_method**: Spreader/interpolator algorithm.
 
-* ``gpu_method=0`` : makes an automatic choice of one of the below methods, based on our heuristics.
+* ``gpu_method=0`` : makes an automatic choice of one of the below methods, based on our heuristics. The choice is made in ``setpts``, from the number of nonuniform points, the fine-grid size, the kernel width, and the device's multiprocessor count and L2 cache size.
 
 * ``gpu_method=1`` : uses a nonuniform points-driven method, either unsorted which is referred to as GM in our paper, or sorted which is called GM-sort in our paper, depending on option ``gpu_sort`` below.
 
-* ``gpu_method=2`` : for spreading only, ie, type 1 transforms, uses a shared memory output-block driven method, referred to as SM in our paper. Has no effect for interpolation (type 2 transforms).
+* ``gpu_method=2`` : uses a shared memory method, referred to as SM in our paper, for spreading (type 1) and interpolation (type 2).
 
 * ``gpu_method=3`` : for spreading only, ie, type 1 transforms, uses a shared memory output-block driven method with a different algorithm referred as OD. If the padded bins do not fit in shared memory, or the default bins only fit at 3/4 of their size or less, they are kept in global memory (at most 64 MB).
 

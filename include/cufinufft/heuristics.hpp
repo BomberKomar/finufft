@@ -29,11 +29,11 @@ template<typename T>
 void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int dim,
                              const CUFINUFFT_BIGINT *mstu, cufinufft_opts *opts);
 
-// For gpu_method=0: method 2 (SM) for type 1/3 if its bins fit in shared memory,
-// otherwise method 1 (GM).
+// Method that gpu_method=0 uses for M points on a fine grid of nf points: 1, 2 or 3;
+// method 1 if the picked one does not fit.
 template<typename T>
-int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns,
-                  const cufinufft_opts &opts);
+int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns, std::int64_t M,
+                  std::int64_t nf, int ntransf, const cufinufft_opts &opts);
 
 // Method 3 uses global memory if its bins and np do not fit in shared memory, or if
 // the auto bin is capped at 3/4 of its default or less. Global memory is then usually

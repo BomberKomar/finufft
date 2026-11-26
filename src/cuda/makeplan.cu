@@ -171,9 +171,6 @@ template<typename T> void cufinufft_plan_t<T>::allocate_subprob_state() {
     std::cerr << "[allocate] error: invalid method\n";
     throw finufft::exception(FINUFFT_ERR_METHOD_NOTVALID);
   }
-  if (!opts.gpu_spreadinterponly)
-    for (int idim = 0; idim < dim; ++idim)
-      resize_discard(fwkerhalf[idim], nf123[idim] / 2 + 1);
 }
 template void cufinufft_plan_t<float>::allocate_subprob_state();
 template void cufinufft_plan_t<double>::allocate_subprob_state();
@@ -217,6 +214,30 @@ template<typename T> void cufinufft_plan_t<T>::allocate_nupts() {
 }
 template void cufinufft_plan_t<float>::allocate_nupts();
 template void cufinufft_plan_t<double>::allocate_nupts();
+
+// Sets up the bins and np of opts.gpu_method, and method3_global.
+template<typename T> void cufinufft_plan_t<T>::setup_method() {
+  using namespace cufinufft::common;
+  opts.gpu_np = opts.gpu_method == 3 ? opts.gpu_np : 0;
+  method3_global =
+      opts.gpu_method == 3 && method3_uses_global<T>(gpu, dim, spopts.nspread, opts);
+  if (method3_global)
+    cufinufft_setup_method3_global<T>(gpu, dim, spopts.nspread, &opts);
+  else
+    cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
+}
+template void cufinufft_plan_t<float>::setup_method();
+template void cufinufft_plan_t<double>::setup_method();
+
+// gpu_method=0: sets up the method choose_method picks for M_ points.
+template<typename T> void cufinufft_plan_t<T>::setup_auto_method(int M_) {
+  opts            = *auto_opts;
+  opts.gpu_method = cufinufft::common::choose_method<T>(gpu, type, dim, spopts.nspread,
+                                                        M_, nf, ntransf, opts);
+  setup_method();
+}
+template void cufinufft_plan_t<float>::setup_auto_method(int);
+template void cufinufft_plan_t<double>::setup_auto_method(int);
 
 template<typename T>
 cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, int iflag_,
@@ -293,7 +314,6 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
 
   // set nf1, nf2, nf3 to 1 for type 3, type 1, type 2 will overwrite this
   nf123 = {1, 1, 1};
-  opts.gpu_np = opts.gpu_method == 3 ? opts.gpu_np : 0;
 
   if (type != 3) {
     mstu = {nmodes[0], nmodes[1], nmodes[2]};
@@ -327,18 +347,12 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
     printf("[cufinufft] spreader options:\n");
     printf("[cufinufft] nspread: %d\n", spopts.nspread);
   }
-  {
-    /* Automatically set GPU method. */
-    if (opts.gpu_method == 0)
-      opts.gpu_method = choose_method<T>(gpu, type, dim, spopts.nspread, opts);
-    method3_global =
-        opts.gpu_method == 3 && method3_uses_global<T>(gpu, dim, spopts.nspread, opts);
-    if (method3_global)
-      cufinufft_setup_method3_global<T>(gpu, dim, spopts.nspread, &opts);
-    else
-      cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
-    THROW_IF_CUDA_ERROR();
-  }
+  // gpu_method=0: setpts picks the method once M is known.
+  if (opts.gpu_method == 0)
+    auto_opts = opts;
+  else
+    setup_method();
+  THROW_IF_CUDA_ERROR();
 
   // dynamically request the maximum amount of shared memory available
   // for the spreader
@@ -393,7 +407,8 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
       printf("[cufinufft] batchsize=%d (nf=%d ntransf=%d maxbatchsize=%d)\n", batchsize,
              nf, ntransf, opts.gpu_maxbatchsize);
 
-    allocate_subprob_state();
+    // The bin arrays depend on the method, which gpu_method=0 picks in setpts.
+    if (!auto_opts) allocate_subprob_state();
 
     // We don't need any cuFFT plans or kernel values if we are only spreading /
     // interpolating
@@ -428,6 +443,8 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
       checkCudaErrors(
           cudaMemcpyAsync(d_fseries_precomp_f.data(), fseries_precomp_f,
                           sizeof(fseries_precomp_f), cudaMemcpyHostToDevice, stream));
+      for (int idim = 0; idim < dim; ++idim)
+        resize_discard(fwkerhalf[idim], nf123[idim] / 2 + 1);
       // the full fseries is done on the GPU here
       fseries_kernel_compute(dim, nf123, d_fseries_precomp_f.data(),
                              d_fseries_precomp_phase.data(), fwkerhalf, spopts.nspread,
