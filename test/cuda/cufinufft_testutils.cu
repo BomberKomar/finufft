@@ -23,8 +23,6 @@ cufinufft_opts method3_opts() {
   return o;
 }
 
-// ---- method 3 storage: shared or global memory ----
-
 void test_method3_storage() {
   GpuCapabilities gpu{};
   gpu.max_smem_per_block_optin = 101376; // 99 KB of shared memory per block

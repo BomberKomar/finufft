@@ -80,8 +80,8 @@ static int integer_root(double value, int dim) {
   return r;
 }
 
-// Points the derived pick stages per batch: one warp. Larger np costs shared
-// memory and occupancy without adding work.
+// Default points per batch: one warp. Larger np costs shared memory and occupancy
+// without adding work.
 static constexpr int method3_default_np = 32;
 
 static bool has_user_bin(const cufinufft_opts &opts) {
@@ -279,10 +279,9 @@ void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int d
               ns, opts->gpu_np);
       throw finufft::exception(FINUFFT_ERR_INSUFFICIENT_SHMEM);
     }
-    const bool user_np  = (opts->gpu_np != 0);
-    const bool user_bin = has_user_bin(*opts);
-    const char *note =
-        user_bin ? (user_np ? "(user)" : "(user bin)") : (user_np ? "(user np)" : "");
+    const bool user_np = (opts->gpu_np != 0);
+    const char *note   = user_np ? "(user np)" : "";
+    if (has_user_bin(*opts)) note = user_np ? "(user)" : "(user bin)";
     opts->gpu_binsizex = config->binsize[0];
     opts->gpu_binsizey = config->binsize[1];
     opts->gpu_binsizez = config->binsize[2];
@@ -308,7 +307,7 @@ void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int d
   if (opts->gpu_binsizex < 1 || opts->gpu_binsizey < 1 || opts->gpu_binsizez < 1) {
     fprintf(stderr, "[cufinufft] Invalid bin %dx%dx%d for Method %d.\n",
             opts->gpu_binsizex, opts->gpu_binsizey, opts->gpu_binsizez, opts->gpu_method);
-    throw finufft::exception(FINUFFT_ERR_INVALID_ARGUMENT);
+    throw finufft::exception(FINUFFT_ERR_BINSIZE_NOTVALID);
   }
 }
 
@@ -331,12 +330,12 @@ int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns,
 }
 
 std::int64_t method3_subgrid_size(int dim, int ns, const cufinufft_opts &opts) {
-  const int pad                 = 2 * ((ns + 1) / 2);
+  const int padding             = 2 * ((ns + 1) / 2);
   const std::array<int, 3> bins = {opts.gpu_binsizex, opts.gpu_binsizey,
                                    opts.gpu_binsizez};
   std::int64_t size             = 1;
   for (int d = 0; d < dim; ++d) {
-    size *= std::int64_t(bins[d]) + pad;
+    size *= std::int64_t(bins[d]) + padding;
     // already over the budget; stop before overflow
     if (size > std::numeric_limits<int>::max()) break;
   }
@@ -351,10 +350,9 @@ void cufinufft_setup_method3_global(const GpuCapabilities &gpu, int dim, int ns,
   if (opts->gpu_binsizey == 0) opts->gpu_binsizey = (dim >= 2) ? bin : 1;
   if (opts->gpu_binsizez == 0) opts->gpu_binsizez = (dim >= 3) ? bin : 1;
   if (opts->gpu_np == 0) opts->gpu_np = method3_default_np;
-  if (opts->gpu_binsizex < 1 || opts->gpu_binsizey < 1 || opts->gpu_binsizez < 1 ||
-      opts->gpu_np < 1) {
-    fprintf(stderr, "[cufinufft] Invalid bin %dx%dx%d or gpu_np (%d) for Method 3.\n",
-            opts->gpu_binsizex, opts->gpu_binsizey, opts->gpu_binsizez, opts->gpu_np);
+  if (opts->gpu_np < 1) {
+    fprintf(stderr, "[cufinufft] Invalid gpu_np (%d): should be 0 (auto) or > 0.\n",
+            opts->gpu_np);
     throw finufft::exception(FINUFFT_ERR_INVALID_ARGUMENT);
   }
   const std::size_t points = shared_memory_per_point<T>(dim, ns) * opts->gpu_np;
@@ -368,11 +366,11 @@ void cufinufft_setup_method3_global(const GpuCapabilities &gpu, int dim, int ns,
   const std::int64_t subgrid_size = method3_subgrid_size(dim, ns, *opts);
   if (subgrid_size > std::int64_t(method3_global_budget / sizeof(cuda_complex<T>))) {
     fprintf(stderr,
-            "[cufinufft] Method 3 tile %dx%dx%d is larger than the %zu-byte limit of "
-            "global memory.\n",
+            "[cufinufft] Method 3 bin %dx%dx%d is too large: its padded tile is over "
+            "%zu bytes.\n",
             opts->gpu_binsizex, opts->gpu_binsizey, opts->gpu_binsizez,
             method3_global_budget);
-    throw finufft::exception(FINUFFT_ERR_MAXNALLOC);
+    throw finufft::exception(FINUFFT_ERR_BINSIZE_NOTVALID);
   }
   if (opts->debug >= 1)
     printf("[cufinufft] Method 3: dim=%d, ns=%d, bin=%dx%dx%d, np=%d (global)\n", dim, ns,

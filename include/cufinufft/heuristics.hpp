@@ -35,14 +35,15 @@ template<typename T>
 int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns,
                   const cufinufft_opts &opts);
 
-// Method 3 uses global memory if nothing fits in shared memory, or if the auto bin is
-// capped at 3/4 of its default or less. Global memory is then usually faster.
+// Method 3 uses global memory if its bins and np do not fit in shared memory, or if
+// the auto bin is capped at 3/4 of its default or less. Global memory is then usually
+// faster.
 template<typename T>
 bool method3_uses_global(const GpuCapabilities &gpu, int dim, int ns,
                          const cufinufft_opts &opts);
 
-// Throws if the np points do not fit in shared memory or the tile is over
-// method3_global_budget.
+// Sets the bins and np of Method 3 with its tile in global memory. Throws if the np
+// points do not fit in shared memory or the tile is over method3_global_budget.
 template<typename T>
 void cufinufft_setup_method3_global(const GpuCapabilities &gpu, int dim, int ns,
                                     cufinufft_opts *opts);
@@ -50,7 +51,7 @@ void cufinufft_setup_method3_global(const GpuCapabilities &gpu, int dim, int ns,
 // Grid points in one padded tile.
 std::int64_t method3_subgrid_size(int dim, int ns, const cufinufft_opts &opts);
 
-// Per-launch limits with the tile in global memory.
+// Limits per launch with the tiles in global memory. The budget is in bytes.
 inline constexpr std::size_t method3_global_budget = std::size_t(64) << 20;
 inline constexpr int method3_global_blocks_per_sm  = 4;
 

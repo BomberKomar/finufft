@@ -101,7 +101,8 @@ int main() {
                  FINUFFT_ERR_METHOD_NOTVALID, 11);
   if (rc) return rc;
 
-  // Method 3 tile of 4x the shared memory (8-byte cells) -> expect CUFINUFFT_SUCCESS
+  // Method 3 tile of 4x the shared memory (8 bytes per grid point) -> expect
+  // CUFINUFFT_SUCCESS
   int device = 0;
   int smem   = 0;
   if (cudaGetDevice(&device) != cudaSuccess ||
@@ -122,19 +123,27 @@ int main() {
   if (rc) return rc;
   cufinufftf_destroy(fplan);
 
-  // np points over the shared memory -> expect FINUFFT_ERR_INSUFFICIENT_SHMEM
+  // gpu_np too large for shared memory -> expect FINUFFT_ERR_INSUFFICIENT_SHMEM
   opts.gpu_np = smem;
   rc          = cufinufftf_makeplan(1, 3, N, 1, 1, 1e-5f, &fplan, &opts);
   rc          = check_rc("method 3 global np", rc, FINUFFT_ERR_INSUFFICIENT_SHMEM, 13);
   if (rc) return rc;
 
-  // Tile over 64 MB -> expect FINUFFT_ERR_MAXNALLOC
+  // Tile over 64 MB -> expect FINUFFT_ERR_BINSIZE_NOTVALID
   opts.gpu_np       = 0;
   opts.gpu_binsizex = 256;
   opts.gpu_binsizey = 256;
   opts.gpu_binsizez = 256;
   rc                = cufinufftf_makeplan(1, 3, N, 1, 1, 1e-5f, &fplan, &opts);
-  rc                = check_rc("method 3 global limit", rc, FINUFFT_ERR_MAXNALLOC, 14);
+  rc = check_rc("method 3 global limit", rc, FINUFFT_ERR_BINSIZE_NOTVALID, 14);
+  if (rc) return rc;
+
+  // Negative gpu_np -> expect FINUFFT_ERR_INVALID_ARGUMENT
+  cufinufft_default_opts(&opts);
+  opts.gpu_method = 3;
+  opts.gpu_np     = -16;
+  rc              = cufinufftf_makeplan(1, 3, N, 1, 1, 1e-5f, &fplan, &opts);
+  rc = check_rc("method 3 negative np", rc, FINUFFT_ERR_INVALID_ARGUMENT, 15);
   if (rc) return rc;
 
   // Destroy null -> expect FINUFFT_ERR_PLAN_NOTVALID
