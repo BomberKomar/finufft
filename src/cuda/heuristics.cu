@@ -328,7 +328,7 @@ static constexpr int method0_points_per_sm     = 64;
 static constexpr int method0_points_per_sm_1d  = 256;
 static constexpr double method0_l2_fraction_1d = 0.125;
 static constexpr int method0_max_ns_1d         = 8;
-static constexpr double method3_min_density    = 0.02;
+static constexpr double method0_min_density    = 0.02;
 static constexpr int method0_grid_per_sm_t2    = 5120;
 
 template<typename T>
@@ -344,7 +344,7 @@ int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns, std::in
         return M <= method0_points_per_sm_1d * sms ? 1 : 2;
       return ns <= method0_max_ns_1d ? 2 : 3;
     }
-    return M <= method3_min_density * nf ? 1 : 3;
+    return M <= method0_min_density * nf ? 1 : 3;
   }();
   if (method == 2 && !method2_shared_config<T>(gpu, dim, ns, opts)) return 1;
   // Without user bins or np, Method 3 keeps its tile in global memory if it does not fit.
