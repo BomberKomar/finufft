@@ -3,6 +3,22 @@ If not stated, CPU FINUFFT is assumed (old cuFINUFFT <=1.3 listed separately).
 Please wrap at 80 chars per line. From v2.6 we split changes into 4 categories.
 
 -------------------------------------------------------------------------------
+v2.7.0-dev
+
+Performance/accuracy/code improvements:
+
+* cuFINUFFT: `gpu_method=3` keeps its padded bins in global memory (at most
+  64 MB) if they do not fit in shared memory, which used to be an error, or if
+  the default bins only fit at 3/4 of their size or less. (Vasyliev)
+
+Bugfixes:
+
+* cuFINUFFT: fixed out-of-bounds writes that could happen with `gpu_method=3`
+  when a padded bin is wider than the fine grid, as in small 1D transforms.
+  (Vasyliev)
+
+
+-------------------------------------------------------------------------------
 v2.6.0 (release candidate 1, 11/24/26)
 
 API and behavior changes:
