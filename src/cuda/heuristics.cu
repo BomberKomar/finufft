@@ -323,10 +323,35 @@ bool method3_uses_global(const GpuCapabilities &gpu, int dim, int ns,
          shared->binsize[0] <= method3_global_bin_fraction * method3_target_bin(dim);
 }
 
+// gpu_method=0 thresholds, fitted to timings of methods 1, 2 and 3 on four GPUs.
+static constexpr int method0_points_per_sm     = 64;
+static constexpr int method0_points_per_sm_1d  = 256;
+static constexpr double method0_l2_fraction_1d = 0.125;
+static constexpr int method0_max_ns_1d         = 8;
+static constexpr double method0_min_density    = 0.02;
+static constexpr int method0_grid_per_sm_t2    = 5120;
+
 template<typename T>
-int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns,
-                  const cufinufft_opts &opts) {
-  return type != 2 && method2_shared_config<T>(gpu, dim, ns, opts) ? 2 : 1;
+int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns, std::int64_t M,
+                  std::int64_t nf, int ntransf, const cufinufft_opts &opts) {
+  const std::int64_t sms = std::max(1, gpu.multiprocessor_count);
+  const int method       = [&] {
+    if (type == 2) return dim < 3 && nf > method0_grid_per_sm_t2 * sms ? 2 : 1;
+    if (M <= method0_points_per_sm * sms) return 1;
+    if (dim == 1) {
+      const double grid_bytes = double(nf) * sizeof(cuda_complex<T>) * ntransf;
+      if (grid_bytes <= method0_l2_fraction_1d * gpu.l2_cache_size)
+        return M <= method0_points_per_sm_1d * sms ? 1 : 2;
+      return ns <= method0_max_ns_1d ? 2 : 3;
+    }
+    return M <= method0_min_density * nf ? 1 : 3;
+  }();
+  if (method == 2 && !method2_shared_config<T>(gpu, dim, ns, opts)) return 1;
+  // Without user bins or np, Method 3 keeps its tile in global memory if it does not fit.
+  if (method == 3 && (has_user_bin(opts) || opts.gpu_np != 0) &&
+      !method3_shared_config<T>(gpu, dim, ns, opts))
+    return 1;
+  return method;
 }
 
 std::int64_t method3_subgrid_size(int dim, int ns, const cufinufft_opts &opts) {
@@ -422,10 +447,10 @@ template void cufinufft_setup_method3_global<float>(const GpuCapabilities &, int
                                                     cufinufft_opts *);
 template void cufinufft_setup_method3_global<double>(const GpuCapabilities &, int, int,
                                                      cufinufft_opts *);
-template int choose_method<float>(const GpuCapabilities &, int, int, int,
-                                  const cufinufft_opts &);
-template int choose_method<double>(const GpuCapabilities &, int, int, int,
-                                   const cufinufft_opts &);
+template int choose_method<float>(const GpuCapabilities &, int, int, int, std::int64_t,
+                                  std::int64_t, int, const cufinufft_opts &);
+template int choose_method<double>(const GpuCapabilities &, int, int, int, std::int64_t,
+                                   std::int64_t, int, const cufinufft_opts &);
 template int choose_batchsize<float>(const GpuCapabilities &, const cufinufft_opts &, int,
                                      std::int64_t);
 template int choose_batchsize<double>(const GpuCapabilities &, const cufinufft_opts &,
