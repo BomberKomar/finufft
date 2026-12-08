@@ -13,8 +13,6 @@ using cufinufft::common::cufinufft_setup_binsize;
 using cufinufft::common::cufinufft_setup_method3_global;
 using cufinufft::common::method3_uses_global;
 
-namespace {
-
 cufinufft_opts method3_opts() {
   cufinufft_opts o;
   cufinufft_default_opts(&o);
@@ -49,8 +47,6 @@ void test_method3_storage() {
   assert(g.gpu_binsizex == 6 && g.gpu_binsizey == 6 && g.gpu_binsizez == 6);
   assert(g.gpu_np == 32);
 }
-
-} // namespace
 
 int main() {
   test_method3_storage();

@@ -65,10 +65,10 @@ __device__ FINUFFT_FLATTEN void spread_output_driven_subprob(
 
   const output_driven_scratch<T, ndim, ns> scratch(shared, local_subgrid_size, np,
                                                    global_subgrid);
-  auto *local_subgrid = scratch.local_subgrid;
-  auto *nupts_sm      = scratch.nupts_sm;
-  auto *kerevals      = scratch.kerevals;
-  auto *shift         = scratch.shift;
+  auto local_subgrid = scratch.local_subgrid;
+  auto nupts_sm      = scratch.nupts_sm;
+  auto kerevals      = scratch.kerevals;
+  auto shift         = scratch.shift;
 
   // set local_subgrid to zero
   for (int i = threadIdx.x; i < local_subgrid_size; i += blockDim.x) {
@@ -130,7 +130,7 @@ __global__ FINUFFT_FLATTEN void spread_output_driven(
     cuda_complex<T> *subgrids, int subgrid_size) {
   extern __shared__ char sharedbuf[];
   // Dynamic shared memory has no type.
-  auto *shared = reinterpret_cast<cuda_complex<T> *>(sharedbuf);
+  auto shared = reinterpret_cast<cuda_complex<T> *>(sharedbuf);
   if constexpr (GLOBAL) {
     cuda_complex<T> *subgrid = subgrids + std::size_t(blockIdx.x) * subgrid_size;
     for (int subpidx = blockIdx.x; subpidx < p.totalnumsubprob; subpidx += gridDim.x) {
@@ -186,12 +186,13 @@ void spread_output_driven_launch(const cufinufft_plan_t<T> &d_plan,
     }
   };
   const bool horner = d_plan.opts.gpu_kerevalmeth == 1;
-  if (global)
+  if (global) {
     horner ? launch(spread_output_driven<T, 1, ndim, ns, true>)
            : launch(spread_output_driven<T, 0, ndim, ns, true>);
-  else
+  } else {
     horner ? launch(spread_output_driven<T, 1, ndim, ns, false>)
            : launch(spread_output_driven<T, 0, ndim, ns, false>);
+  }
 }
 
 template<typename T, int Ndim> struct SpreadOutputDrivenCaller {

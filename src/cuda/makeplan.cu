@@ -329,14 +329,17 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
   }
   {
     /* Automatically set GPU method. */
-    if (opts.gpu_method == 0)
+    if (opts.gpu_method == 0) {
       opts.gpu_method = choose_method<T>(gpu, type, dim, spopts.nspread, opts);
+    }
     method3_global =
         opts.gpu_method == 3 && method3_uses_global<T>(gpu, dim, spopts.nspread, opts);
-    if (method3_global)
+    if (method3_global) {
       cufinufft_setup_method3_global<T>(gpu, dim, spopts.nspread, &opts);
-    else
+    }
+    if (!method3_global) {
       cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
+    }
     THROW_IF_CUDA_ERROR();
   }
 
