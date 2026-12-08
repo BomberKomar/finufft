@@ -9,8 +9,6 @@
 #include <iostream>
 #include <limits>
 #include <optional>
-#include <stdexcept>
-#include <string>
 
 #include <cuda.h>
 
@@ -82,6 +80,26 @@ static int integer_root(double value, int dim) {
   return r;
 }
 
+// Default points per batch: one warp. Larger np costs shared memory and occupancy
+// without adding work.
+static constexpr int method3_default_np = 32;
+
+static bool has_user_bin(const cufinufft_opts &opts) {
+  return (opts.gpu_binsizex | opts.gpu_binsizey | opts.gpu_binsizez) != 0;
+}
+
+// Smaller bins are slower on all GPUs: more padding per point. Larger bins are slower
+// once fewer blocks fit per SM, which starts sooner on GPUs with less shared memory.
+static int method3_target_bin(int dim) {
+  if (dim == 1) {
+    return 256;
+  }
+  if (dim == 2) {
+    return 16;
+  }
+  return 6;
+}
+
 // Function to find bin_size_x == bin_size_y
 // where bin_size_x * bin_size_y * bin_size_z < mem_size
 template<typename T> int find_bin_size(std::size_t mem_size, int dim, int ns) {
@@ -91,11 +109,73 @@ template<typename T> int find_bin_size(std::size_t mem_size, int dim, int ns) {
   return bin_size;
 }
 
+namespace {
+struct method3_config {
+  std::array<int, 3> binsize;
+  int np;
+};
+} // namespace
+
+// Method 2 bins that fit in shared memory, if any.
+template<typename T>
+static std::optional<std::array<int, 3>> method2_shared_config(
+    const GpuCapabilities &gpu, int dim, int ns, const cufinufft_opts &opts) {
+  // At about one NU point per fine-grid point, a bin of gpu_maxsubprobsize fine-grid
+  // points is one subproblem, so its tile is added to the grid once.
+  const int shmem_limit = gpu.max_smem_per_block_optin;
+  const int bin         = std::min(integer_root(double(opts.gpu_maxsubprobsize), dim),
+                                   find_bin_size<T>(shmem_limit, dim, ns));
+  std::array<int, 3> bins{opts.gpu_binsizex, opts.gpu_binsizey, opts.gpu_binsizez};
+  for (int d = 0; d < 3; ++d) {
+    if (bins[d] == 0) {
+      bins[d] = d < dim ? bin : 1;
+    }
+  }
+  if (bins[0] < 1 || bins[1] < 1 || bins[2] < 1) {
+    return std::nullopt;
+  }
+  if (shared_memory_required<T>(dim, ns, bins[0], bins[1], bins[2], 0) >
+      std::size_t(shmem_limit)) {
+    return std::nullopt;
+  }
+  return bins;
+}
+
+// Method 3 bins and np that fit in shared memory, if any. The user's np and bins
+// replace the defaults.
+template<typename T>
+static std::optional<method3_config> method3_shared_config(
+    const GpuCapabilities &gpu, int dim, int ns, const cufinufft_opts &opts) {
+  const int shmem_limit  = gpu.max_smem_per_block_optin;
+  const int shmem_per_pt = static_cast<int>(shared_memory_per_point<T>(dim, ns));
+  const int np           = opts.gpu_np ? opts.gpu_np : method3_default_np;
+
+  // Capped so that the tile fits in the shared memory left after the np points.
+  const std::int64_t tile_mem =
+      std::max<std::int64_t>(0, shmem_limit - std::int64_t(np) * shmem_per_pt);
+  const int bin =
+      std::min(method3_target_bin(dim), find_bin_size<T>(std::size_t(tile_mem), dim, ns));
+
+  method3_config c{{opts.gpu_binsizex, opts.gpu_binsizey, opts.gpu_binsizez}, np};
+  for (int d = 0; d < 3; ++d) {
+    if (c.binsize[d] == 0) {
+      c.binsize[d] = d < dim ? bin : 1;
+    }
+  }
+  if (np < 1 || c.binsize[0] < 1 || c.binsize[1] < 1 || c.binsize[2] < 1) {
+    return std::nullopt;
+  }
+  if (shared_memory_required<T>(dim, ns, c.binsize[0], c.binsize[1], c.binsize[2], np) >
+      std::size_t(shmem_limit)) {
+    return std::nullopt;
+  }
+  return c;
+}
+
 template<typename T>
 void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int dim,
                              const CUFINUFFT_BIGINT *mstu, cufinufft_opts *opts) {
   const int shmem_limit = gpu.max_smem_per_block_optin;
-  const int shmem_per_pt = static_cast<int>(shared_memory_per_point<T>(dim, ns));
 
   gpu.print_classification(opts->debug);
 
@@ -103,16 +183,6 @@ void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int d
     if (opts->gpu_binsizex == 0) opts->gpu_binsizex = bin;
     if (opts->gpu_binsizey == 0) opts->gpu_binsizey = (dim >= 2) ? bin : 1;
     if (opts->gpu_binsizez == 0) opts->gpu_binsizez = (dim >= 3) ? bin : 1;
-  };
-
-  auto validate_fit = [&](int np) {
-    size_t need = shared_memory_required<T>(dim, ns, opts->gpu_binsizex,
-                                            opts->gpu_binsizey, opts->gpu_binsizez, np);
-    if (need > static_cast<size_t>(shmem_limit)) {
-      throw std::runtime_error("[cufinufft] Config exceeds " +
-                               std::to_string(shmem_limit) + " bytes available (needs " +
-                               std::to_string(need) + " bytes)");
-    }
   };
 
   auto debug_print = [&](int method, int np, const char *note) {
@@ -196,80 +266,37 @@ void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int d
   }
 
   case 2: {
-    // One subproblem is one block's batch of <= maxsubprobsize points, so size the
-    // bin to fill a subproblem at the ~1 point/cell design density: bin^dim = msub,
-    // capped by the largest padded tile that fits shared memory. Dense f64 3D on
-    // large-smem parts wants a smaller bin, but its optimum is device-jagged and
-    // method 3 serves those cells faster, so no table is worth reintroducing.
-    if (opts->gpu_maxsubprobsize < 1)
-      throw std::runtime_error("[cufinufft] Invalid gpu_maxsubprobsize (" +
-                               std::to_string(opts->gpu_maxsubprobsize) +
-                               ") for Method 2.");
-    const int bin = std::min(integer_root(double(opts->gpu_maxsubprobsize), dim),
-                             find_bin_size<T>(shmem_limit, dim, ns));
-    if (bin < 1)
-      throw std::runtime_error("[cufinufft] Insufficient shmem for Method 2 (ns=" +
-                               std::to_string(ns) + "). Try Method 1.");
-    set_bins(bin);
-    validate_fit(0);
+    const auto shared = method2_shared_config<T>(gpu, dim, ns, *opts);
+    if (!shared) {
+      fprintf(stderr,
+              "[cufinufft] Insufficient shmem for Method 2 (ns=%d). Try Method 1.\n", ns);
+      throw finufft::exception(FINUFFT_ERR_INSUFFICIENT_SHMEM);
+    }
+    const auto &bins   = *shared;
+    opts->gpu_binsizex = bins[0];
+    opts->gpu_binsizey = bins[1];
+    opts->gpu_binsizez = bins[2];
     debug_print(2, 0, "");
     break;
   }
 
   case 3: {
-    const bool user_np  = (opts->gpu_np != 0);
-    const bool user_bin = (opts->gpu_binsizex | opts->gpu_binsizey | opts->gpu_binsizez);
-
-    // Points the derived pick stages per batch: one warp. Larger np costs shared
-    // memory and occupancy without adding work. The tile is capped against the
-    // memory left after them, not against the whole limit, because the block
-    // allocates tile + derived_np * shmem_per_pt.
-    constexpr int derived_np = 32;
-
-    // The bin response is a broad valley: its lower edge (halo amplification,
-    // (1+2*ceil(ns/2)/bin)^dim work per point) is device-independent, its upper edge
-    // (resident blocks/SM = smem/tile) only rises with more shared memory. A
-    // low-valley pick therefore transfers across devices: bin 256/16/6, capped by the
-    // largest tile that fits.
-    const auto valley_bin    = [&] {
-      const int target = [&] {
-        if (dim == 1) return 256;
-        if (dim == 2) return 16;
-        return 6;
-      }();
-      const int tile_mem = std::max(0, shmem_limit - derived_np * shmem_per_pt);
-      return std::min(target, find_bin_size<T>(tile_mem, dim, ns));
-    };
-
-    const char *note = "";
-    if (user_np && !user_bin) {
-      const int avail = shmem_limit - opts->gpu_np * shmem_per_pt;
-      if (avail <= 0)
-        throw std::runtime_error(
-            "[cufinufft] gpu_np=" + std::to_string(opts->gpu_np) + " too large");
-      set_bins(find_bin_size<T>(avail, dim, ns));
-      note = "(user np)";
-    } else if (user_bin) {
-      // The bin-size guard rejects a 0 dim: fill the unset dims with the derived pick.
-      set_bins(std::max(1, valley_bin()));
-      if (!user_np) { // fill the shared memory left after the tile
-        const int rem = shmem_limit - int(shared_memory_required<T>(
-                                          dim, ns, opts->gpu_binsizex, opts->gpu_binsizey,
-                                          opts->gpu_binsizez, 0));
-        if (rem < shmem_per_pt * 16)
-          throw std::runtime_error("[cufinufft] User bin too large (no room for np≥16)");
-        opts->gpu_np = std::max(16, (rem / shmem_per_pt) & ~15);
-      }
-      note = user_np ? "(user)" : "(user bin)";
-    } else {
-      const int bin = valley_bin();
-      if (bin < 1)
-        throw std::runtime_error("[cufinufft] Insufficient shmem for Method 3 (ns=" +
-                                 std::to_string(ns) + "). Try Method 1.");
-      set_bins(bin);
-      opts->gpu_np = derived_np;
+    const auto shared = method3_shared_config<T>(gpu, dim, ns, *opts);
+    if (!shared) {
+      fprintf(stderr, "[cufinufft] Insufficient shmem for Method 3 (ns=%d, gpu_np=%d).\n",
+              ns, opts->gpu_np);
+      throw finufft::exception(FINUFFT_ERR_INSUFFICIENT_SHMEM);
     }
-    validate_fit(opts->gpu_np);
+    const bool user_np = (opts->gpu_np != 0);
+    const char *note   = user_np ? "(user np)" : "";
+    if (has_user_bin(*opts)) {
+      note = user_np ? "(user)" : "(user bin)";
+    }
+    const auto &config = *shared;
+    opts->gpu_binsizex = config.binsize[0];
+    opts->gpu_binsizey = config.binsize[1];
+    opts->gpu_binsizez = config.binsize[2];
+    opts->gpu_np       = config.np;
     debug_print(3, opts->gpu_np, note);
     break;
   }
@@ -284,14 +311,100 @@ void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int d
     break;
 
   default:
-    throw std::runtime_error(
-        "[cufinufft] Invalid gpu_method=" + std::to_string(opts->gpu_method));
+    fprintf(stderr, "[cufinufft] Invalid gpu_method (%d).\n", opts->gpu_method);
+    throw finufft::exception(FINUFFT_ERR_METHOD_NOTVALID);
   }
 
-  if (opts->gpu_binsizex < 1 || opts->gpu_binsizey < 1 || opts->gpu_binsizez < 1)
-    throw std::runtime_error(
-        "[cufinufft] BUG: Invalid bin sizes (method=" + std::to_string(opts->gpu_method) +
-        ", ns=" + std::to_string(ns) + ")");
+  if (opts->gpu_binsizex < 1 || opts->gpu_binsizey < 1 || opts->gpu_binsizez < 1) {
+    fprintf(stderr, "[cufinufft] Invalid bin %dx%dx%d for Method %d.\n",
+            opts->gpu_binsizex, opts->gpu_binsizey, opts->gpu_binsizez, opts->gpu_method);
+    throw finufft::exception(FINUFFT_ERR_BINSIZE_NOTVALID);
+  }
+}
+
+// Global memory is faster once the shared-memory bin is at most 3/4 of the default.
+static constexpr double method3_global_bin_fraction = 0.75;
+
+template<typename T>
+bool method3_uses_global(const GpuCapabilities &gpu, int dim, int ns,
+                         const cufinufft_opts &opts) {
+  const auto shared = method3_shared_config<T>(gpu, dim, ns, opts);
+  if (!shared) {
+    return true;
+  }
+  const auto &config = *shared;
+  return !has_user_bin(opts) &&
+         config.binsize[0] <= method3_global_bin_fraction * method3_target_bin(dim);
+}
+
+template<typename T>
+int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns,
+                  const cufinufft_opts &opts) {
+  return type != 2 && method2_shared_config<T>(gpu, dim, ns, opts) ? 2 : 1;
+}
+
+std::int64_t method3_subgrid_size(int dim, int ns, const cufinufft_opts &opts) {
+  const int padding             = 2 * ((ns + 1) / 2);
+  const std::array<int, 3> bins = {opts.gpu_binsizex, opts.gpu_binsizey,
+                                   opts.gpu_binsizez};
+  std::int64_t size             = 1;
+  for (int d = 0; d < dim; ++d) {
+    size *= std::int64_t(bins[d]) + padding;
+    // already over the budget; stop before overflow
+    if (size > std::numeric_limits<int>::max()) {
+      break;
+    }
+  }
+  return size;
+}
+
+template<typename T>
+void cufinufft_setup_method3_global(const GpuCapabilities &gpu, int dim, int ns,
+                                    cufinufft_opts *opts) {
+  const int bin = method3_target_bin(dim);
+  if (opts->gpu_binsizex == 0) {
+    opts->gpu_binsizex = bin;
+  }
+  if (opts->gpu_binsizey == 0) {
+    opts->gpu_binsizey = (dim >= 2) ? bin : 1;
+  }
+  if (opts->gpu_binsizez == 0) {
+    opts->gpu_binsizez = (dim >= 3) ? bin : 1;
+  }
+  if (opts->gpu_np == 0) {
+    opts->gpu_np = method3_default_np;
+  }
+  if (opts->gpu_np < 1) {
+    fprintf(stderr, "[cufinufft] Invalid gpu_np (%d): should be 0 (auto) or > 0.\n",
+            opts->gpu_np);
+    throw finufft::exception(FINUFFT_ERR_INVALID_ARGUMENT);
+  }
+  const std::size_t points = shared_memory_per_point<T>(dim, ns) * opts->gpu_np;
+  if (points > std::size_t(gpu.max_smem_per_block_optin)) {
+    fprintf(stderr,
+            "[cufinufft] Method 3 with gpu_np=%d needs %zu bytes of shared memory, but "
+            "the device supports only %d bytes.\n",
+            opts->gpu_np, points, gpu.max_smem_per_block_optin);
+    throw finufft::exception(FINUFFT_ERR_INSUFFICIENT_SHMEM);
+  }
+  const std::int64_t subgrid_size = method3_subgrid_size(dim, ns, *opts);
+  if (subgrid_size > std::int64_t(method3_global_budget / sizeof(cuda_complex<T>))) {
+    fprintf(stderr,
+            "[cufinufft] Method 3 bin %dx%dx%d is too large: its padded tile is over "
+            "%zu bytes.\n",
+            opts->gpu_binsizex, opts->gpu_binsizey, opts->gpu_binsizez,
+            method3_global_budget);
+    throw finufft::exception(FINUFFT_ERR_BINSIZE_NOTVALID);
+  }
+  if (opts->debug >= 1) {
+    printf("[cufinufft] Method 3: dim=%d, ns=%d, bin=%dx%dx%d, np=%d (global)\n", dim, ns,
+           opts->gpu_binsizex, opts->gpu_binsizey, opts->gpu_binsizez, opts->gpu_np);
+  }
+  if (opts->debug >= 2) {
+    printf("  Shmem: %zu/%d bytes, global memory: %zu bytes per block\n", points,
+           gpu.max_smem_per_block_optin,
+           std::size_t(subgrid_size) * sizeof(cuda_complex<T>));
+  }
 }
 
 template<typename T>
@@ -327,6 +440,18 @@ template void cufinufft_setup_binsize<float>(const GpuCapabilities &, int type, 
 template void cufinufft_setup_binsize<double>(const GpuCapabilities &, int type, int ns,
                                               int dim, const CUFINUFFT_BIGINT *mstu,
                                               cufinufft_opts *opts);
+template bool method3_uses_global<float>(const GpuCapabilities &, int, int,
+                                         const cufinufft_opts &);
+template bool method3_uses_global<double>(const GpuCapabilities &, int, int,
+                                          const cufinufft_opts &);
+template void cufinufft_setup_method3_global<float>(const GpuCapabilities &, int, int,
+                                                    cufinufft_opts *);
+template void cufinufft_setup_method3_global<double>(const GpuCapabilities &, int, int,
+                                                     cufinufft_opts *);
+template int choose_method<float>(const GpuCapabilities &, int, int, int,
+                                  const cufinufft_opts &);
+template int choose_method<double>(const GpuCapabilities &, int, int, int,
+                                   const cufinufft_opts &);
 template int choose_batchsize<float>(const GpuCapabilities &, const cufinufft_opts &, int,
                                      std::int64_t);
 template int choose_batchsize<double>(const GpuCapabilities &, const cufinufft_opts &,
@@ -335,6 +460,10 @@ template int choose_batchsize<double>(const GpuCapabilities &, const cufinufft_o
 } // namespace cufinufft
 
 template<typename T> std::size_t cufinufft_plan_t<T>::shared_memory_required() const {
+  if (method3_global) {
+    return cufinufft::common::shared_memory_per_point<T>(dim, spopts.nspread) *
+           opts.gpu_np;
+  }
   return cufinufft::common::shared_memory_required<T>(
       dim, spopts.nspread, opts.gpu_binsizex, opts.gpu_binsizey, opts.gpu_binsizez,
       opts.gpu_np);

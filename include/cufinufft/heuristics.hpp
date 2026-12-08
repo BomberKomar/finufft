@@ -29,6 +29,32 @@ template<typename T>
 void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int dim,
                              const CUFINUFFT_BIGINT *mstu, cufinufft_opts *opts);
 
+// For gpu_method=0: method 2 (SM) for type 1/3 if its bins fit in shared memory,
+// otherwise method 1 (GM).
+template<typename T>
+int choose_method(const GpuCapabilities &gpu, int type, int dim, int ns,
+                  const cufinufft_opts &opts);
+
+// Method 3 uses global memory if its bins and np do not fit in shared memory, or if
+// the auto bin is capped at 3/4 of its default or less. Global memory is then usually
+// faster.
+template<typename T>
+bool method3_uses_global(const GpuCapabilities &gpu, int dim, int ns,
+                         const cufinufft_opts &opts);
+
+// Sets the bins and np of Method 3 with its tile in global memory. Throws if the np
+// points do not fit in shared memory or the tile is over method3_global_budget.
+template<typename T>
+void cufinufft_setup_method3_global(const GpuCapabilities &gpu, int dim, int ns,
+                                    cufinufft_opts *opts);
+
+// Grid points in one padded tile.
+std::int64_t method3_subgrid_size(int dim, int ns, const cufinufft_opts &opts);
+
+// Limits per launch with the tiles in global memory. The budget is in bytes.
+inline constexpr std::size_t method3_global_budget = std::size_t(64) << 20;
+inline constexpr int method3_global_blocks_per_sm  = 4;
+
 // How many transforms to batch into one FFT / spread pass, in [1, ntransf]. Needs the
 // fine grid, so it is called once nf is known.
 // opts.gpu_maxbatchsize == 0 means auto; > 0 is honored (capped at ntransf).
