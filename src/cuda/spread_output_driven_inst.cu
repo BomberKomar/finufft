@@ -14,18 +14,19 @@
 namespace cufinufft {
 namespace spreadinterp {
 
-// Output-driven spreading kernel
-template<typename T, int KEREVALMETH, int ndim, int ns>
-__global__ FINUFFT_FLATTEN void spread_output_driven(
-    cufinufft_gpu_data<T> p, const cuda_complex<T> *c, cuda_complex<T> *fw, int np) {
-  extern __shared__ char sharedbuf[];
-
+template<typename T, int KEREVALMETH, int ndim, int ns, bool GLOBAL>
+__device__ FINUFFT_FLATTEN void spread_output_driven_subprob(
+    const cufinufft_gpu_data<T> &p, const cuda_complex<T> *c, cuda_complex<T> *fw, int np,
+    int subpidx, char *sharedbuf, cuda_complex<T> *global_subgrid) {
   T sigma   = p.sigma;
   T es_c    = p.es_c;
   T es_beta = p.es_beta;
 
   // assume that bin_size > ns/2;
-  auto info         = compute_subprob_block_info<T, ndim>(p, blockIdx.x);
+
+  // Shared memory: block b spreads subproblem b. Global memory: subproblems
+  // b, b + gridDim.x, b + 2 * gridDim.x, ...
+  auto info         = compute_subprob_block_info<T, ndim>(p, subpidx);
   auto &binsizes    = info.binsizes;
   auto &offset      = info.offset;
   const int ptstart = info.ptstart;
@@ -46,9 +47,12 @@ __global__ FINUFFT_FLATTEN void spread_output_driven(
   auto *shift = reinterpret_cast<cuda::std::array<int, ndim> *>(
       sharedbuf + np * sizeof(kernel_data) + np * sizeof(cuda_complex<T>));
 
-  auto *local_subgrid = reinterpret_cast<cuda_complex<T> *>(
-      sharedbuf + np * sizeof(kernel_data) + np * sizeof(cuda_complex<T>) +
-      np * sizeof(cuda::std::array<int, ndim>));
+  // Global memory holds only the tile; the points stay in shared memory.
+  auto local_subgrid = global_subgrid ? global_subgrid
+                                      : reinterpret_cast<cuda_complex<T> *>(
+                                            sharedbuf + np * sizeof(kernel_data) +
+                                            np * sizeof(cuda_complex<T>) +
+                                            np * sizeof(cuda::std::array<int, ndim>));
 
   // set local_subgrid to zero
   for (int i = threadIdx.x; i < local_subgrid_size; i += blockDim.x) {
@@ -96,10 +100,40 @@ __global__ FINUFFT_FLATTEN void spread_output_driven(
     }
   }
   /* write to global memory */
-  for (int n = threadIdx.x; n < local_subgrid_size; n += blockDim.x) {
-    const int outidx =
-        output_index_from_flat_local_index<ndim, ns>(n, padded_size, offset, p.nf123);
-    atomicAddComplexGlobal<T>(fw + outidx, local_subgrid[n]);
+  if constexpr (GLOBAL) {
+    // Skips the tile entries that cannot hold data, so a tile wider than the fine
+    // grid is safe.
+    shared_mem_copy_helper<T, ndim, ns>(
+        binsizes, offset, p.nf123, [fw, local_subgrid](int idx_local, int idx_global) {
+          atomicAddComplexGlobal<T>(fw + idx_global, local_subgrid[idx_local]);
+        });
+  } else {
+    for (int n = threadIdx.x; n < local_subgrid_size; n += blockDim.x) {
+      const int outidx =
+          output_index_from_flat_local_index<ndim, ns>(n, padded_size, offset, p.nf123);
+      atomicAddComplexGlobal<T>(fw + outidx, local_subgrid[n]);
+    }
+  }
+}
+
+// Output-driven spreading kernel
+// GLOBAL: each block has its own subgrid in global memory.
+template<typename T, int KEREVALMETH, int ndim, int ns, bool GLOBAL>
+__global__ FINUFFT_FLATTEN void spread_output_driven(
+    cufinufft_gpu_data<T> p, const cuda_complex<T> *c, cuda_complex<T> *fw, int np,
+    cuda_complex<T> *subgrids, int subgrid_size) {
+  extern __shared__ char sharedbuf[];
+  if constexpr (GLOBAL) {
+    cuda_complex<T> *subgrid = subgrids + std::size_t(blockIdx.x) * subgrid_size;
+    for (int subpidx = blockIdx.x; subpidx < p.totalnumsubprob; subpidx += gridDim.x) {
+      spread_output_driven_subprob<T, KEREVALMETH, ndim, ns, true>(p, c, fw, np, subpidx,
+                                                                   sharedbuf, subgrid);
+      // before the next subproblem sets the subgrid to zero
+      __syncthreads();
+    }
+  } else {
+    spread_output_driven_subprob<T, KEREVALMETH, ndim, ns, false>(
+        p, c, fw, np, blockIdx.x, sharedbuf, nullptr);
   }
 }
 
@@ -114,20 +148,44 @@ void spread_output_driven_launch(const cufinufft_plan_t<T> &d_plan,
   const auto sharedplanorysize = d_plan.shared_memory_required();
   const int nthreads           = std::min(256, std::max(bufsz, d_plan.opts.gpu_np));
 
+  using cufinufft::common::method3_global_blocks_per_sm;
+  using cufinufft::common::method3_global_budget;
+  const bool global = d_plan.method3_global();
+  const std::int64_t subgrid_size =
+      cufinufft::common::method3_subgrid_size(ndim, ns, d_plan.opts);
+  std::int64_t nblocks = d_plan.totalnumsubprob;
+  if (global) {
+    const std::int64_t per_device = std::int64_t(method3_global_blocks_per_sm) *
+                                    std::max(1, d_plan.gpu.multiprocessor_count);
+    // >= 1: checked in cufinufft_setup_method3_global, or the tile fits in shared memory
+    const std::int64_t in_budget =
+        method3_global_budget / (subgrid_size * sizeof(cuda_complex<T>));
+    nblocks = std::min({nblocks, per_device, in_budget});
+  }
+  // Uninitialized: each subproblem sets its subgrid to zero.
+  const gpu_scratch<cuda_complex<T>> subgrids(
+      global ? std::size_t(nblocks * subgrid_size) : 0, d_plan.alloc);
+
   const auto launch = [&](auto kernel) {
     cufinufft_set_shared_memory(kernel, d_plan);
     cudaFuncSetSharedMemConfig(reinterpret_cast<const void *>(kernel),
                                cudaSharedMemBankSizeEightByte);
     THROW_IF_CUDA_ERROR();
     for (std::int64_t t = 0; t < blksize; t++) {
-      kernel<<<d_plan.totalnumsubprob, std::min(256, std::max(bufsz, d_plan.opts.gpu_np)),
-               sharedplanorysize, d_plan.stream>>>(
-          d_plan, c + t * d_plan.M, fw + t * d_plan.nf, d_plan.opts.gpu_np);
+      kernel<<<int(nblocks), nthreads, sharedplanorysize, d_plan.stream>>>(
+          d_plan, c + t * d_plan.M, fw + t * d_plan.nf, d_plan.opts.gpu_np,
+          subgrids.data(), int(subgrid_size));
       THROW_IF_CUDA_ERROR();
     }
   };
-  (d_plan.opts.gpu_kerevalmeth == 1) ? launch(spread_output_driven<T, 1, ndim, ns>)
-                                     : launch(spread_output_driven<T, 0, ndim, ns>);
+  const bool horner = d_plan.opts.gpu_kerevalmeth == 1;
+  if (global) {
+    horner ? launch(spread_output_driven<T, 1, ndim, ns, true>)
+           : launch(spread_output_driven<T, 0, ndim, ns, true>);
+  } else {
+    horner ? launch(spread_output_driven<T, 1, ndim, ns, false>)
+           : launch(spread_output_driven<T, 0, ndim, ns, false>);
+  }
 }
 
 template<typename T, int Ndim> struct SpreadOutputDrivenCaller {

@@ -93,7 +93,9 @@ Memory Organization
   Stores kernel weights in shape ``(Np, dim, ns)``. Threads access only their assigned batch rows.
 
 - ``local_subgrid``:
-  A padded shared-memory grid with shape ``(bin_size + padding)^{dim}``.
+  A padded grid with shape ``(bin_size + padding)^{dim}``. It is in shared memory, or in
+  global memory if it is too large (see ``gpu_method=3``) or if the fine grid is so
+  small that the last tile ends more than one grid length past it.
   Where passing is ``padding = 2((ns+1)/2)``.
   Threads write to disjoint sections during accumulation to avoid races.
 
