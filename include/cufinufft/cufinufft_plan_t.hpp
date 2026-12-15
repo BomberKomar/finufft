@@ -391,6 +391,10 @@ private:
   gpu_array<int> numnupts{0, alloc};
   gpu_array<int> subprob_to_nupts{0, alloc};
 
+  // Method 3 tile in global memory: it does not fit in shared memory, or the fine grid
+  // is too small for the shared-memory write-back.
+  bool method3_global() const;
+
   cufft_plan fftplan;
   cudaStream_t stream = 0;
 
